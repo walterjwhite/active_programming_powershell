@@ -1,0 +1,135 @@
+name: code-orchestrator
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'Target GitHub repository (owner/repo) to clone, perform work in, and create PR against'
+        required: false
+        default: ''
+        type: string
+      base_branch:
+        description: 'Base branch to perform work off of (defaults to main)'
+        required: false
+        default: 'main'
+        type: string
+      command:
+        description: 'code-orchestrator CLI command to execute (run, ticket, new-issue, review, test)'
+        required: false
+        default: 'run'
+        type: string
+      prompt:
+        description: 'Prompt text or prompt path'
+        required: false
+        default: ''
+        type: string
+      prompt_name:
+        description: 'Persona prompt name or alias (e.g. ./refactor, ./tests)'
+        required: false
+        default: ''
+        type: string
+      provider:
+        description: 'Coding agent provider (e.g. jules, devin, opencode, copilot, codex)'
+        required: false
+        default: ''
+        type: string
+      review:
+        description: 'Perform review after run completion'
+        required: false
+        default: false
+        type: boolean
+      extra_args:
+        description: 'Additional arguments passed to code-orchestrator'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  central_orchestrator_job:
+    name: Execute code-orchestrator Cross-Repository Worker
+    runs-on: [self-hosted, code-orchestrator]
+    timeout-minutes: 60
+    steps:
+      - name: Check out orchestrator repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js & Cache Dependencies
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install orchestrator dependencies
+        run: npm ci --include-workspace-root --no-audit --no-fund --omit=optional || npm install
+
+      - name: Prepare target workspace & execute code-orchestrator
+        env:
+          JULES_API_KEY: ${{ secrets.JULES_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TARGET_REPO: ${{ inputs.target_repo }}
+          INPUT_BASE_BRANCH: ${{ inputs.base_branch }}
+          INPUT_COMMAND: ${{ inputs.command }}
+          INPUT_PROMPT: ${{ inputs.prompt }}
+          INPUT_PROMPT_NAME: ${{ inputs.prompt_name }}
+          INPUT_PROVIDER: ${{ inputs.provider }}
+          INPUT_REVIEW: ${{ inputs.review }}
+          INPUT_EXTRA_ARGS: ${{ inputs.extra_args }}
+        run: |
+          git config --global user.name "code-orchestrator-bot"
+          git config --global user.email "code-orchestrator@users.noreply.github.com"
+
+          TARGET_DIR="target-workspace"
+          BASE="${INPUT_BASE_BRANCH:-main}"
+
+          if [ -n "$INPUT_TARGET_REPO" ]; then
+            echo "Cloning target repository $INPUT_TARGET_REPO..."
+            gh repo clone "$INPUT_TARGET_REPO" "$TARGET_DIR" -- --branch "$BASE" || gh repo clone "$INPUT_TARGET_REPO" "$TARGET_DIR"
+            cd "$TARGET_DIR"
+            TIMESTAMP=$(date +%Y%m%d%H%M%S)
+            BRANCH_NAME="orchestrator/run-$TIMESTAMP"
+            git checkout -b "$BRANCH_NAME"
+          else
+            echo "No target repository specified, using current workspace."
+            TARGET_DIR="."
+          fi
+
+          CMD="${INPUT_COMMAND:-run}"
+          ARGS=("$CMD")
+          if [ -n "$INPUT_PROMPT" ]; then
+            ARGS+=("$INPUT_PROMPT")
+          fi
+          if [ -n "$INPUT_PROMPT_NAME" ]; then
+            ARGS+=("--with-prompt-name" "$INPUT_PROMPT_NAME")
+          fi
+          if [ -n "$INPUT_PROVIDER" ]; then
+            ARGS+=("--provider" "$INPUT_PROVIDER")
+          fi
+          if [ "$INPUT_REVIEW" = "true" ]; then
+            ARGS+=("--review")
+          fi
+          if [ -n "$INPUT_EXTRA_ARGS" ]; then
+            read -r -a EXTRA <<< "$INPUT_EXTRA_ARGS"
+            ARGS+=("${EXTRA[@]}")
+          fi
+
+          npx code-orchestrator "${ARGS[@]}"
+
+          if [ -n "$INPUT_TARGET_REPO" ]; then
+            if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$BASE" 2>/dev/null || echo '')" ]; then
+              echo "Changes detected, committing and pushing to $BRANCH_NAME..."
+              git add -A
+              git commit -m "code-orchestrator: ${INPUT_PROMPT_NAME:-automated changes}" || true
+              git push -u origin "$BRANCH_NAME"
+              gh pr create --repo "$INPUT_TARGET_REPO" \
+                --base "$BASE" \
+                --head "$BRANCH_NAME" \
+                --title "code-orchestrator: ${INPUT_PROMPT_NAME:-Automated execution update}" \
+                --body "Automated code updates generated by code-orchestrator worker pipeline." || true
+            else
+              echo "No changes produced by code-orchestrator execution."
+            fi
+          fi

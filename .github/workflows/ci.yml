@@ -1,0 +1,100 @@
+name: ci
+
+# Every PowerShell script must parse, and PSScriptAnalyzer must report nothing
+# at error severity.
+#
+# The scripts drive Windows session APIs from a remote host, so nothing here
+# executes them; what is checkable in CI is that every script parses cleanly and
+# that static analysis finds no errors.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  powershell:
+    name: Parse scripts and run PSScriptAnalyzer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install PowerShell
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          curl -fsSL -o /tmp/packages-microsoft-prod.deb \
+            "https://packages.microsoft.com/config/ubuntu/${VERSION_ID}/packages-microsoft-prod.deb"
+          sudo dpkg -i /tmp/packages-microsoft-prod.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq powershell
+          pwsh -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
+
+      - name: Cache PowerShell modules
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/powershell/Modules
+          key: psmodules-${{ runner.os }}-psscriptanalyzer
+
+      - name: Install PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+              Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+              Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force
+          }
+          (Get-Module -ListAvailable -Name PSScriptAnalyzer |
+              Select-Object -First 1).Version.ToString()
+
+      - name: Parse scripts and run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $files = @(git ls-files '*.ps1' '*.psm1' '*.psd1')
+          if ($files.Count -eq 0) {
+              Write-Host 'No PowerShell files to check.'
+              exit 0
+          }
+          Write-Host "Checking $($files.Count) file(s)"
+
+          $parseFailed = $false
+          foreach ($file in $files) {
+              $tokens = $null
+              $errors = $null
+              $resolved = (Resolve-Path -LiteralPath $file).ProviderPath
+              [void] [System.Management.Automation.Language.Parser]::ParseFile(
+                  $resolved, [ref] $tokens, [ref] $errors)
+              if ($errors -and $errors.Count -gt 0) {
+                  $parseFailed = $true
+                  foreach ($parseError in $errors) {
+                      Write-Host "::error file=$file,line=$($parseError.Extent.StartLineNumber)::$($parseError.Message)"
+                  }
+              }
+          }
+          if ($parseFailed) {
+              Write-Host 'Parse errors found.'
+              exit 1
+          }
+
+          # -Path takes a single path, so analyze one file at a time and collect.
+          $findings = @()
+          foreach ($file in $files) {
+              $findings += @(Invoke-ScriptAnalyzer -Path $file -Severity Error)
+          }
+          if ($findings.Count -gt 0) {
+              $findings | Format-Table -AutoSize | Out-String | Write-Host
+              Write-Host "PSScriptAnalyzer reported $($findings.Count) error-severity finding(s)."
+              exit 1
+          }
+
+          Write-Host "Parsed $($files.Count) file(s); PSScriptAnalyzer reports no error-severity findings."
