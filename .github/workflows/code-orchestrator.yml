@@ -66,6 +66,12 @@ jobs:
 
       - name: Prepare target workspace & execute code-orchestrator
         env:
+          # Provider policy is set once for the GB8Z organization; a repository
+          # outside it falls back to the same policy here. The fallback keeps
+          # devin pinned to nixos and blocked elsewhere, and copilot blocked
+          # while its credits are exhausted, when the variable is unset.
+          AGENT_BLOCKED_PROVIDERS: ${{ vars.AGENT_BLOCKED_PROVIDERS || 'devin copilot' }}
+          AGENT_REPO_PROVIDERS: ${{ vars.AGENT_REPO_PROVIDERS || 'GB8Z/nixos=devin' }}
           JULES_API_KEY: ${{ secrets.JULES_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
